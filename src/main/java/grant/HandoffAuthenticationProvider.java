@@ -117,7 +117,8 @@ public class HandoffAuthenticationProvider implements AuthenticationProvider {
             .authorizationServerContext(AuthorizationServerContextHolder.getContext())
             .authorizedScopes(scopes)
             .authorizationGrantType(HandoffGrant.TYPE)
-            .authorizationGrant(request);
+            .authorizationGrant(request)
+            .put(HandoffGrant.ASSERTED_ATTRIBUTE, redeemed.asserted());
 
         OAuth2TokenContext accessTokenContext = tokenContextBuilder.tokenType(OAuth2TokenType.ACCESS_TOKEN).build();
         OAuth2Token generatedAccessToken = this.tokenGenerator.generate(accessTokenContext);
@@ -141,6 +142,9 @@ public class HandoffAuthenticationProvider implements AuthenticationProvider {
         additional.put("sub", redeemed.subject());
         additional.put("src", redeemed.sourceClientId());
         additional.put("roles", String.join(" ", redeemed.roles()));
+        if (redeemed.asserted()) {
+            additional.put("asserted", true);
+        }
         if (StringUtils.hasText(redeemed.context())) {
             additional.put("context", redeemed.context());
         }

@@ -11,6 +11,9 @@ public final class HandoffGrant {
     /** The {@code grant_type} value. Register it on the client that RECEIVES users from other applications. */
     public static final AuthorizationGrantType TYPE = new AuthorizationGrantType("handoff");
 
+    /** Token-context key set when the person was named by the source client (a trusted backend asked on its behalf). */
+    public static final String ASSERTED_ATTRIBUTE = HandoffGrant.class.getName() + ".ASSERTED";
+
     private HandoffGrant() {
     }
 }
