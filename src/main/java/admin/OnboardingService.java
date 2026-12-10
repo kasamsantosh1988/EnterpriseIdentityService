@@ -44,6 +44,10 @@ public class OnboardingService {
 
     private static final int MAX_LINKS = 50;
 
+    private static final int MAX_HANDOFF_ROLES = 50;
+
+    private static final Pattern HANDOFF_ROLE = Pattern.compile("[A-Za-z0-9_.-]{1,50}");
+
     private static final SecureRandom RANDOM = new SecureRandom();
 
     public record DirectorySpec(String type, String verifyUrl, String statusUrl, String verifySecretRef,
@@ -51,12 +55,17 @@ public class OnboardingService {
             String passwordHashType) {
     }
 
+    /**
+     * handoffRoles: roles this client may give to the people it hands off (used when a trusted backend asks for a code on
+     * its behalf). handoffIssuerFor: targets this client may request codes for, on behalf of other clients.
+     */
     public record AppSpec(String clientId, String name, List<String> redirectUris, List<String> scopes,
             List<String> grants, List<String> audiences, DirectorySpec directory, List<String> handoffTargets,
-            List<String> acceptsHandoffFrom) {
+            List<String> acceptsHandoffFrom, List<String> handoffRoles, List<String> handoffIssuerFor) {
     }
 
-    public record HandoffLinks(String clientId, List<String> handoffTargets, List<String> acceptsHandoffFrom) {
+    public record HandoffLinks(String clientId, List<String> handoffTargets, List<String> acceptsHandoffFrom,
+            List<String> handoffRoles, List<String> handoffIssuerFor) {
     }
 
     public record Created(String clientId, String clientSecret) {
@@ -152,24 +161,36 @@ public class OnboardingService {
         if (spec.acceptsHandoffFrom() != null && !spec.acceptsHandoffFrom().isEmpty()) {
             this.handoffs.replaceAccepts(spec.clientId(), spec.acceptsHandoffFrom());
         }
+        if (spec.handoffRoles() != null && !spec.handoffRoles().isEmpty()) {
+            this.handoffs.replaceRoles(spec.clientId(), spec.handoffRoles());
+        }
+        if (spec.handoffIssuerFor() != null && !spec.handoffIssuerFor().isEmpty()) {
+            this.handoffs.replaceIssuerTargets(spec.clientId(), spec.handoffIssuerFor());
+        }
         this.audit.record("CLIENT_REGISTERED", spec.clientId(), null, "SUCCESS", null, "by " + adminClient);
         return new Created(spec.clientId(), secret);
     }
 
+    /** Same as the longer form, leaving handoffRoles and handoffIssuerFor unchanged. */
+    @Transactional
+    public HandoffLinks setHandoffLinks(String clientId, List<String> targets, List<String> accepts,
+            String adminClient) {
+        return setHandoffLinks(clientId, targets, accepts, null, null, adminClient);
+    }
+
     /**
-     * Changes an application's hand-off links. null = leave that side unchanged, empty list = clear it. A hand-off works
+     * Changes an application's hand-off links. null = leave that part unchanged, empty list = clear it. A hand-off works
      * only when the source lists the target AND the target lists the source.
      */
     @Transactional
     public HandoffLinks setHandoffLinks(String clientId, List<String> targets, List<String> accepts,
-            String adminClient) {
+            List<String> roles, List<String> issuerFor, String adminClient) {
         RegisteredClient client = this.clients.findByClientId(clientId);
         if (client == null) {
             throw new InvalidSpecException("Unknown client");
         }
         if (targets != null) {
             validateLinkIds(clientId, targets, "handoffTargets");
-            this.handoffs.replaceTargets(clientId, targets);
         }
         if (accepts != null) {
             validateLinkIds(clientId, accepts, "acceptsHandoffFrom");
@@ -177,6 +198,25 @@ public class OnboardingService {
                 throw new InvalidSpecException("acceptsHandoffFrom requires the 'handoff' grant");
             }
             this.handoffs.replaceAccepts(clientId, accepts);
+        }
+        if (roles != null) {
+            validateHandoffRoles(roles);
+            this.handoffs.replaceRoles(clientId, roles);
+        }
+        if (issuerFor != null) {
+            validateLinkIds(clientId, issuerFor, "handoffIssuerFor");
+        }
+        // After this change a client may be a hand-off source (handoffTargets) or an issuer (handoffIssuerFor), not both.
+        List<String> finalTargets = (targets != null) ? targets : this.handoffs.targetsOf(clientId);
+        List<String> finalIssuerFor = (issuerFor != null) ? issuerFor : this.handoffs.issuerTargetsOf(clientId);
+        if (!finalTargets.isEmpty() && !finalIssuerFor.isEmpty()) {
+            throw new InvalidSpecException("A hand-off issuer cannot also be a hand-off source");
+        }
+        if (targets != null) {
+            this.handoffs.replaceTargets(clientId, targets);
+        }
+        if (issuerFor != null) {
+            this.handoffs.replaceIssuerTargets(clientId, issuerFor);
         }
         this.audit.record("HANDOFF_LINKS_CHANGED", clientId, null, "SUCCESS", null, "by " + adminClient);
         return handoffLinks(clientId);
@@ -186,7 +226,19 @@ public class OnboardingService {
         if (this.clients.findByClientId(clientId) == null) {
             throw new InvalidSpecException("Unknown client");
         }
-        return new HandoffLinks(clientId, this.handoffs.targetsOf(clientId), this.handoffs.acceptsOf(clientId));
+        return new HandoffLinks(clientId, this.handoffs.targetsOf(clientId), this.handoffs.acceptsOf(clientId),
+                this.handoffs.rolesOf(clientId), this.handoffs.issuerTargetsOf(clientId));
+    }
+
+    private static void validateHandoffRoles(List<String> roles) {
+        if (roles.size() > MAX_HANDOFF_ROLES) {
+            throw new InvalidSpecException("handoffRoles may list at most " + MAX_HANDOFF_ROLES + " roles");
+        }
+        for (String role : roles) {
+            if (role == null || !HANDOFF_ROLE.matcher(role).matches()) {
+                throw new InvalidSpecException("handoffRoles entries must be 1-50 letters, digits, '.', '_' or '-'");
+            }
+        }
     }
 
     private static void validateLinkIds(String self, List<String> ids, String field) {
@@ -306,6 +358,16 @@ public class OnboardingService {
             validateLinkIds(spec.clientId(), spec.acceptsHandoffFrom(), "acceptsHandoffFrom");
             if (!spec.acceptsHandoffFrom().isEmpty() && !spec.grants().contains("handoff")) {
                 throw new InvalidSpecException("acceptsHandoffFrom requires the 'handoff' grant");
+            }
+        }
+        if (spec.handoffRoles() != null) {
+            validateHandoffRoles(spec.handoffRoles());
+        }
+        if (spec.handoffIssuerFor() != null) {
+            validateLinkIds(spec.clientId(), spec.handoffIssuerFor(), "handoffIssuerFor");
+            if (!spec.handoffIssuerFor().isEmpty() && spec.handoffTargets() != null
+                    && !spec.handoffTargets().isEmpty()) {
+                throw new InvalidSpecException("A hand-off issuer cannot also be a hand-off source");
             }
         }
     }

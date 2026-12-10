@@ -58,12 +58,15 @@ public class AdminOnboardingController {
         return this.onboarding.handoffLinks(clientId);
     }
 
-    /** Body: { "handoffTargets": [...], "acceptsHandoffFrom": [...] }. A missing field is left unchanged; [] clears it. */
+    /**
+     * Body: { "handoffTargets": [...], "acceptsHandoffFrom": [...], "handoffRoles": [...], "handoffIssuerFor": [...] }.
+     * A missing field is left unchanged; [] clears it.
+     */
     @PostMapping("/admin/apps/{clientId}/handoff-links")
     OnboardingService.HandoffLinks setHandoffLinks(@PathVariable String clientId,
             @RequestBody OnboardingService.HandoffLinks body, Authentication admin) {
         return this.onboarding.setHandoffLinks(clientId, body.handoffTargets(), body.acceptsHandoffFrom(),
-                admin.getName());
+                body.handoffRoles(), body.handoffIssuerFor(), admin.getName());
     }
 
     @PostMapping("/admin/resource-servers")
