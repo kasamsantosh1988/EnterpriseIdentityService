@@ -28,13 +28,18 @@ import org.springframework.web.bind.annotation.RestController;
  * body ("subjectToken"), so the user's token never travels in the URL or the Authorization header. Secrets are 256-bit
  * random values, so there is no guessing to rate limit here; failures are audited.
  *
- * Request:  { "targetClientId": "app2", "subjectToken": "<user's access token>", "context": "<opaque text, optional>" }
+ * Request (a source application): { "targetClientId": "app2", "subjectToken": "<user's access token>", "context": "<opaque text, optional>" }
+ * Request (a hand-off issuer, for example the eKYC API, on behalf of a client that called it with client_credentials):
+ *   { "targetClientId": "ekyc", "subjectToken": "<that client's service token>", "userRef": "agent-77",
+ *     "roles": ["PARTNER_AGENT"], "context": "<opaque text, optional>" }
  * Response: { "code": "...", "expires_in": 60 }   (Cache-Control: no-store)
  */
 @RestController
 public class HandoffController {
 
-    public record IssueRequest(String targetClientId, String subjectToken, String context) {
+    /** userRef and roles are used only by hand-off issuers (a trusted backend asking on behalf of a client). */
+    public record IssueRequest(String targetClientId, String subjectToken, String context, String userRef,
+            java.util.List<String> roles) {
     }
 
     private final HandoffService service;
@@ -67,8 +72,13 @@ public class HandoffController {
             return body(HttpStatus.BAD_REQUEST, Map.of("error", "invalid_request", "error_description",
                     "A JSON body is required"));
         }
-        HandoffService.Issued issued = this.service.issue(caller, request.subjectToken(), request.targetClientId(),
-                request.context(), http.getRemoteAddr());
+        // A client registered as a hand-off issuer always uses the "on behalf" form (subjectToken = the source client's
+        // service token). Every other client uses the user form (subjectToken = a user it signed in itself).
+        HandoffService.Issued issued = this.service.isIssuer(caller)
+                ? this.service.issueOnBehalf(caller, request.subjectToken(), request.targetClientId(),
+                        request.userRef(), request.roles(), request.context(), http.getRemoteAddr())
+                : this.service.issue(caller, request.subjectToken(), request.targetClientId(), request.context(),
+                        http.getRemoteAddr());
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("code", issued.code());
         response.put("expires_in", issued.expiresIn());

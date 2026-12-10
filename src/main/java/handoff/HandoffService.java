@@ -67,6 +67,15 @@ public class HandoffService {
 
     private static final String NOT_ALLOWED = "This hand-off is not allowed";
 
+    /** The part after "<clientId>:" for a hand-off asked for on behalf of a client. No ':' and no spaces. */
+    private static final Pattern USER_REF = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.@=-]{0,99}");
+
+    private static final Pattern ROLE = Pattern.compile("[A-Za-z0-9_.-]{1,50}");
+
+    private static final String DEFAULT_USER_REF = "service";
+
+    private static final int MAX_ROLES = 50;
+
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final OAuth2AuthorizationService authorizations;
@@ -81,10 +90,14 @@ public class HandoffService {
 
     private final int maxContextLength;
 
+    private final int maxIssuesPerMinute;
+
     public HandoffService(OAuth2AuthorizationService authorizations, RegisteredClientRepository clients,
             HandoffRepository handoffs, AuditService audit,
             @Value("${authserver.handoff.code-ttl:60s}") Duration codeTtl,
-            @Value("${authserver.handoff.max-context-length:2048}") int maxContextLength) {
+            @Value("${authserver.handoff.max-context-length:2048}") int maxContextLength,
+            @Value("${authserver.handoff.max-issues-per-minute:60}") int maxIssuesPerMinute) {
+        this.maxIssuesPerMinute = Math.max(1, maxIssuesPerMinute);
         this.authorizations = authorizations;
         this.clients = clients;
         this.handoffs = handoffs;
@@ -146,6 +159,102 @@ public class HandoffService {
         this.handoffs.insertCode(code, source.getClientId(), targetClientId, subject, rolesOf(access), context, now,
                 now.plus(this.codeTtl));
         this.audit.record("HANDOFF_ISSUED", source.getClientId(), subject, "SUCCESS", ip, "to " + targetClientId);
+        return new Issued(code, this.codeTtl.toSeconds());
+    }
+
+    /** True when the client is registered to request hand-off codes on behalf of other clients. */
+    public boolean isIssuer(RegisteredClient client) {
+        return this.handoffs.isIssuer(client.getClientId());
+    }
+
+    /**
+     * A hand-off requested by a trusted backend (the "issuer", for example the eKYC API) on behalf of a SOURCE client
+     * (for example a partner) that called it with a client_credentials token. The issuer presents the source's token as
+     * proof; this server checks it itself, so an issuer cannot invent a source. The person is named by the source
+     * ("userRef"), and the roles must be a subset of the roles registered for that source ("handoffRoles").
+     * The resulting principal is always "<source clientId>:<userRef>" and the code is marked as asserted.
+     */
+    public Issued issueOnBehalf(RegisteredClient issuer, String subjectToken, String targetClientId, String userRef,
+            List<String> requestedRoles, String context, String ip) {
+        if (!StringUtils.hasText(subjectToken)) {
+            throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request", "subjectToken is required");
+        }
+        if (targetClientId == null || !CLIENT_ID.matcher(targetClientId).matches()) {
+            throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request", "targetClientId is invalid");
+        }
+        String reference = StringUtils.hasText(userRef) ? userRef : DEFAULT_USER_REF;
+        if (!USER_REF.matcher(reference).matches()) {
+            throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request",
+                    "userRef must be 1-100 characters: letters, digits, '.', '_', '@', '=' or '-'");
+        }
+        if (requestedRoles != null && (requestedRoles.size() > MAX_ROLES
+                || requestedRoles.stream().anyMatch((role) -> role == null || !ROLE.matcher(role).matches()))) {
+            throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request",
+                    "roles must be at most " + MAX_ROLES + " names of 1-50 letters, digits, '.', '_' or '-'");
+        }
+        if (context != null && (context.length() > this.maxContextLength || !CONTEXT.matcher(context).matches())) {
+            throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request",
+                    "context must be printable text of at most " + this.maxContextLength + " characters");
+        }
+
+        // 1. The issuer may do this, and only for its own target.
+        if (!this.handoffs.isIssuerFor(issuer.getClientId(), targetClientId)) {
+            return deny(issuer, null, targetClientId, HttpStatus.FORBIDDEN, "access_denied", NOT_ALLOWED,
+                    "caller is not an issuer for this target");
+        }
+
+        // 2. The source's pass: an active client_credentials token of a client other than the issuer.
+        OAuth2Authorization authorization = this.authorizations.findByToken(subjectToken, OAuth2TokenType.ACCESS_TOKEN);
+        if (authorization == null) {
+            return deny(issuer, null, targetClientId, HttpStatus.UNAUTHORIZED, "invalid_token",
+                    "The subject token is not valid", "unknown token");
+        }
+        OAuth2Authorization.Token<OAuth2AccessToken> access = authorization.getAccessToken();
+        if (access == null || !access.isActive()) {
+            return deny(issuer, authorization.getPrincipalName(), targetClientId, HttpStatus.UNAUTHORIZED,
+                    "invalid_token", "The subject token is not valid", "inactive token");
+        }
+        RegisteredClient source = this.clients.findById(authorization.getRegisteredClientId());
+        if (source == null || !AuthorizationGrantType.CLIENT_CREDENTIALS.equals(authorization.getAuthorizationGrantType())
+                || !source.getClientId().equals(authorization.getPrincipalName())
+                || source.getClientId().equals(issuer.getClientId())) {
+            return deny(issuer, authorization.getPrincipalName(), targetClientId, HttpStatus.FORBIDDEN, "access_denied",
+                    "The subject token must be a service token of another client", "not a source service token");
+        }
+
+        // 3. Both sides agreed (source lists the target, target accepts the source). One answer for every reason.
+        RegisteredClient target = this.clients.findByClientId(targetClientId);
+        boolean allowed = target != null && target.getAuthorizationGrantTypes().contains(HandoffGrant.TYPE)
+                && this.handoffs.isAllowed(source.getClientId(), targetClientId);
+        if (!allowed) {
+            return deny(issuer, source.getClientId(), targetClientId, HttpStatus.FORBIDDEN, "access_denied",
+                    NOT_ALLOWED, "no agreed link from " + source.getClientId());
+        }
+
+        // 4. Roles: the source's registered roles, or a subset of them. Nobody can ask for more.
+        List<String> registered = this.handoffs.rolesOf(source.getClientId());
+        List<String> roles = (requestedRoles == null || requestedRoles.isEmpty()) ? registered : requestedRoles;
+        if (!registered.containsAll(roles)) {
+            return deny(issuer, source.getClientId(), targetClientId, HttpStatus.FORBIDDEN, "access_denied",
+                    "A requested role is not registered for this client", "role outside handoffRoles");
+        }
+
+        // 5. Rate limit per source, counted in the database so every node sees the same number.
+        Instant now = Instant.now();
+        if (this.handoffs.countIssuedSince(source.getClientId(), now.minusSeconds(60)) >= this.maxIssuesPerMinute) {
+            this.audit.record("HANDOFF_DENIED", issuer.getClientId(), source.getClientId(), "FAILURE", ip,
+                    "to " + targetClientId + ": rate limit");
+            throw new HandoffException(HttpStatus.TOO_MANY_REQUESTS, "too_many_requests",
+                    "Too many hand-offs for this client; try again in a minute");
+        }
+
+        // 6. Store the context and return the code.
+        String subject = source.getClientId() + ":" + reference;
+        String code = newCode();
+        this.handoffs.insertCode(code, source.getClientId(), targetClientId, subject, roles, context, now,
+                now.plus(this.codeTtl), issuer.getClientId(), true);
+        this.audit.record("HANDOFF_ISSUED_ON_BEHALF", issuer.getClientId(), subject, "SUCCESS", ip,
+                "to " + targetClientId + " for " + source.getClientId());
         return new Issued(code, this.codeTtl.toSeconds());
     }
 
