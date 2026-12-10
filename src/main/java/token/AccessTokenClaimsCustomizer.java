@@ -67,6 +67,10 @@ public class AccessTokenClaimsCustomizer implements OAuth2TokenCustomizer<OAuth2
                 if (HandoffGrant.TYPE.equals(context.getAuthorizationGrantType())) {
                     // The user was vouched for by another application: "dir" is that application, not this client.
                     claims.claim("src", name.substring(0, separator));
+                    if (Boolean.TRUE.equals(context.get(HandoffGrant.ASSERTED_ATTRIBUTE))) {
+                        // The source (not this server) named the person: a trusted backend asked on its behalf.
+                        claims.claim("asserted", true);
+                    }
                 }
             }
         }
