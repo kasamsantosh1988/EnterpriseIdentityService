@@ -128,6 +128,48 @@ class DevSeedRunner implements ApplicationRunner {
 
         seedGateway();
         seedApp2();
+        seedPartnerAndIssuer();
+    }
+
+    /**
+     * Hand-off on behalf of a client: "demo-partner" calls an API with client_credentials, and "demo-issuer" (standing
+     * in for the target's own API) asks for a hand-off code to demo-app2 on the partner's behalf, presenting the
+     * partner's service token. demo-app2 accepts demo-partner; the partner may only give the role PARTNER_AGENT.
+     */
+    private void seedPartnerAndIssuer() {
+        seedServiceClient("demo-partner", "demo-partner-secret", "Demo partner (client_credentials)", "demo.partner");
+        seedServiceClient("demo-issuer", "demo-issuer-secret", "Demo hand-off issuer (target API)", null);
+        this.handoffs.replaceTargets("demo-partner", java.util.List.of("demo-app2"));
+        this.handoffs.replaceAccepts("demo-app2", java.util.List.of(CLIENT_ID, "demo-partner"));
+        this.handoffs.replaceRoles("demo-partner", java.util.List.of("PARTNER_AGENT"));
+        this.handoffs.replaceIssuerTargets("demo-issuer", java.util.List.of("demo-app2"));
+        log.info("Dev hand-off on behalf: demo-issuer may request codes to demo-app2 for demo-partner (role PARTNER_AGENT)");
+    }
+
+    private void seedServiceClient(String id, String secret, String name, String scope) {
+        RegisteredClient existing = this.clients.findByClientId(id);
+        RegisteredClient.Builder builder = RegisteredClient
+            .withId(existing != null ? existing.getId() : UUID.randomUUID().toString())
+            .clientId(id)
+            .clientName(name)
+            .clientSecret(this.passwordEncoder.encode(secret))
+            .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.CLIENT_SECRET_POST)
+            .authorizationGrantType(AuthorizationGrantType.CLIENT_CREDENTIALS)
+            .tokenSettings(TokenSettings.builder()
+                .accessTokenFormat(OAuth2TokenFormat.REFERENCE)
+                .accessTokenTimeToLive(Duration.ofMinutes(30))
+                .build());
+        if (scope != null) {
+            builder.scope(scope);
+        }
+        this.clients.save(builder.build());
+        log.info("Dev client '{}' {} (secret '{}')", id, existing == null ? "created" : "updated", secret);
+        if (scope != null && count("SELECT COUNT(*) FROM client_audience WHERE client_id = :c", id) == 0) {
+            this.jdbc.sql("INSERT INTO client_audience (client_id, audience) VALUES (:c, 'demo-api')")
+                .param("c", id)
+                .update();
+        }
     }
 
     /**
@@ -160,7 +202,7 @@ class DevSeedRunner implements ApplicationRunner {
                 .update();
         }
         this.handoffs.replaceTargets(CLIENT_ID, java.util.List.of(id));
-        this.handoffs.replaceAccepts(id, java.util.List.of(CLIENT_ID));
+        this.handoffs.replaceAccepts(id, java.util.List.of(CLIENT_ID));      // seedPartnerAndIssuer() adds demo-partner
         log.info("Dev hand-off link {} -> {} approved on both sides", CLIENT_ID, id);
     }
 
