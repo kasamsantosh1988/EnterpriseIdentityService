@@ -34,6 +34,12 @@ management:
       show-details: never
 
 authserver:
+  handoff:
+    code-ttl: ${HANDOFF_CODE_TTL:60s}              # default life of a hand-off code (between 5s and 7 days)
+    max-code-ttl: ${HANDOFF_MAX_CODE_TTL:15m}      # the longest life a caller may ask for with "expiresInSeconds" (never above 7 days)
+    code-max-uses: ${HANDOFF_CODE_MAX_USES:1}      # times a code can be redeemed when the request does not say (1 = one-time)
+    max-code-uses: ${HANDOFF_MAX_CODE_USES:1}      # the most a request may ask for with "maxUses" (never above 10)
+    token-ttl: ${HANDOFF_TOKEN_TTL:}               # access token life for users who arrive by hand-off, e.g. 60m (empty = the client's own setting, 30m)
   # Public base URL clients and resource servers use. Must match the "iss" you want in tokens.
   issuer: ${AUTH_ISSUER:http://localhost:9000}
   signing:
