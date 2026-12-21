@@ -1,6 +1,7 @@
 package com.example.authserver.grant;
 
 import java.security.Principal;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -35,6 +36,7 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2ClientAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
 import org.springframework.security.oauth2.server.authorization.context.AuthorizationServerContextHolder;
+import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
 import org.springframework.security.oauth2.server.authorization.token.DefaultOAuth2TokenContext;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenContext;
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenGenerator;
@@ -62,12 +64,20 @@ public class HandoffAuthenticationProvider implements AuthenticationProvider {
 
     private final AuditService audit;
 
+    /** Access token life for users who arrive by hand-off (authserver.handoff.token-ttl); null = the client's own setting. */
+    private Duration tokenTtl;
+
     public HandoffAuthenticationProvider(OAuth2AuthorizationService authorizationService,
             OAuth2TokenGenerator<? extends OAuth2Token> tokenGenerator, HandoffRepository handoffs, AuditService audit) {
         this.authorizationService = authorizationService;
         this.tokenGenerator = tokenGenerator;
         this.handoffs = handoffs;
         this.audit = audit;
+    }
+
+    /** Gives hand-off tokens their own lifetime, whatever the client's general access token setting is. */
+    public void setTokenTtl(Duration tokenTtl) {
+        this.tokenTtl = tokenTtl;
     }
 
     @Override
@@ -111,8 +121,16 @@ public class HandoffAuthenticationProvider implements AuthenticationProvider {
         UsernamePasswordAuthenticationToken user = UsernamePasswordAuthenticationToken.authenticated(principal, null,
                 authorities);
 
+        RegisteredClient tokenClient = registeredClient;
+        if (this.tokenTtl != null) {
+            tokenClient = RegisteredClient.from(registeredClient)
+                .tokenSettings(TokenSettings.withSettings(registeredClient.getTokenSettings().getSettings())
+                    .accessTokenTimeToLive(this.tokenTtl)
+                    .build())
+                .build();
+        }
         DefaultOAuth2TokenContext.Builder tokenContextBuilder = DefaultOAuth2TokenContext.builder()
-            .registeredClient(registeredClient)
+            .registeredClient(tokenClient)
             .principal(user)
             .authorizationServerContext(AuthorizationServerContextHolder.getContext())
             .authorizedScopes(scopes)
