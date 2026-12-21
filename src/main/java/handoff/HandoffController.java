@@ -32,14 +32,18 @@ import org.springframework.web.bind.annotation.RestController;
  * Request (a hand-off issuer, for example the eKYC API, on behalf of a client that called it with client_credentials):
  *   { "targetClientId": "ekyc", "subjectToken": "<that client's service token>", "userRef": "agent-77",
  *     "roles": ["PARTNER_AGENT"], "context": "<opaque text, optional>" }
- * Response: { "code": "...", "expires_in": 60 }   (Cache-Control: no-store)
+ * Both forms accept an optional "expiresInSeconds" (a link that will be sent to a customer by SMS or email needs longer
+ * than a redirect); it is limited to authserver.handoff.max-code-ttl. Without it the default code-ttl applies.
+ * Both forms also accept an optional "maxUses" (how many times the code can be redeemed); it is limited to
+ * authserver.handoff.max-code-uses. Without it authserver.handoff.code-max-uses applies (default 1).
+ * Response: { "code": "...", "expires_in": 60, "max_uses": 1 }   (Cache-Control: no-store)
  */
 @RestController
 public class HandoffController {
 
     /** userRef and roles are used only by hand-off issuers (a trusted backend asking on behalf of a client). */
     public record IssueRequest(String targetClientId, String subjectToken, String context, String userRef,
-            java.util.List<String> roles) {
+            java.util.List<String> roles, Long expiresInSeconds, Integer maxUses) {
     }
 
     private final HandoffService service;
@@ -76,12 +80,14 @@ public class HandoffController {
         // service token). Every other client uses the user form (subjectToken = a user it signed in itself).
         HandoffService.Issued issued = this.service.isIssuer(caller)
                 ? this.service.issueOnBehalf(caller, request.subjectToken(), request.targetClientId(),
-                        request.userRef(), request.roles(), request.context(), http.getRemoteAddr())
+                        request.userRef(), request.roles(), request.context(), http.getRemoteAddr(),
+                        request.expiresInSeconds(), request.maxUses())
                 : this.service.issue(caller, request.subjectToken(), request.targetClientId(), request.context(),
-                        http.getRemoteAddr());
+                        http.getRemoteAddr(), request.expiresInSeconds(), request.maxUses());
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("code", issued.code());
         response.put("expires_in", issued.expiresIn());
+        response.put("max_uses", issued.maxUses());
         return body(HttpStatus.OK, response);
     }
 

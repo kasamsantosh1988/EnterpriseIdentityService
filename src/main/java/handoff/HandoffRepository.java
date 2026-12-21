@@ -171,18 +171,25 @@ public class HandoffRepository {
 
     public void insertCode(String code, String sourceClientId, String targetClientId, String subject,
             Collection<String> roles, String context, Instant now, Instant expiresAt) {
-        insertCode(code, sourceClientId, targetClientId, subject, roles, context, now, expiresAt, null, false);
+        insertCode(code, sourceClientId, targetClientId, subject, roles, context, now, expiresAt, null, false, 1);
     }
 
     /** issuedBy and asserted are set when a trusted backend requested the code on behalf of the source client. */
     public void insertCode(String code, String sourceClientId, String targetClientId, String subject,
             Collection<String> roles, String context, Instant now, Instant expiresAt, String issuedBy,
             boolean asserted) {
+        insertCode(code, sourceClientId, targetClientId, subject, roles, context, now, expiresAt, issuedBy, asserted, 1);
+    }
+
+    /** maxUses: how many times the code may be redeemed within its lifetime (1 = one-time code). */
+    public void insertCode(String code, String sourceClientId, String targetClientId, String subject,
+            Collection<String> roles, String context, Instant now, Instant expiresAt, String issuedBy,
+            boolean asserted, int maxUses) {
         this.jdbc.sql("""
                 INSERT INTO handoff_code
                     (code_hash, source_client_id, target_client_id, subject, roles, context_value, created_at, expires_at,
-                     issued_by, asserted)
-                VALUES (:h, :s, :t, :subject, :roles, :ctx, :created, :expires, :issuedBy, :asserted)
+                     issued_by, asserted, max_uses, use_count)
+                VALUES (:h, :s, :t, :subject, :roles, :ctx, :created, :expires, :issuedBy, :asserted, :maxUses, 0)
                 """)
             .param("h", hash(code))
             .param("s", sourceClientId)
@@ -194,19 +201,21 @@ public class HandoffRepository {
             .param("expires", Timestamp.from(expiresAt))
             .param("issuedBy", StringUtils.hasText(issuedBy) ? issuedBy : null)
             .param("asserted", asserted ? 1 : 0)
+            .param("maxUses", Math.max(1, Math.min(maxUses, 10)))
             .update();
     }
 
     /**
-     * Uses a code: it must exist, belong to this target, be unused and unexpired. The first caller wins (the update is
-     * conditional), and the stored context and roles are wiped straight away.
+     * Uses a code: it must exist, belong to this target, be unexpired and have uses left. The update is conditional, so
+     * two callers can never share the last use. The stored context and roles are wiped when the last allowed use is
+     * taken (for the default of one use, straight away) and in any case when the expired row is deleted.
      */
     @Transactional
     public Optional<Redeemed> consume(String code, String targetClientId, Instant now) {
         String hash = hash(code);
         int updated = this.jdbc.sql("""
-                UPDATE handoff_code SET used_at = :now
-                WHERE code_hash = :h AND target_client_id = :t AND used_at IS NULL AND expires_at > :now
+                UPDATE handoff_code SET used_at = :now, use_count = use_count + 1
+                WHERE code_hash = :h AND target_client_id = :t AND use_count < max_uses AND expires_at > :now
                 """)
             .param("now", Timestamp.from(now))
             .param("h", hash)
@@ -221,7 +230,7 @@ public class HandoffRepository {
             .query((rs, rowNum) -> new Redeemed(rs.getString(1), rs.getString(2), splitRoles(rs.getString(3)),
                     rs.getString(4), rs.getInt(5) == 1))
             .single();
-        this.jdbc.sql("UPDATE handoff_code SET context_value = NULL, roles = NULL WHERE code_hash = :h")
+        this.jdbc.sql("UPDATE handoff_code SET context_value = NULL, roles = NULL WHERE code_hash = :h AND use_count >= max_uses")
             .param("h", hash)
             .update();
         return Optional.of(redeemed);

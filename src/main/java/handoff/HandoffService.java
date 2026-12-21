@@ -35,7 +35,7 @@ import org.springframework.util.StringUtils;
 public class HandoffService {
 
     /** What the caller gets back. */
-    public record Issued(String code, long expiresIn) {
+    public record Issued(String code, long expiresIn, int maxUses) {
     }
 
     /** A refusal with the HTTP status and OAuth-style error to answer with. */
@@ -102,11 +102,81 @@ public class HandoffService {
         this.clients = clients;
         this.handoffs = handoffs;
         this.audit = audit;
-        this.codeTtl = codeTtl;
+        this.codeTtl = clampTtl(codeTtl);
         this.maxContextLength = Math.min(maxContextLength, 2048);          // the column holds 2048
     }
 
+    private static final Duration MIN_TTL = Duration.ofSeconds(5);
+
+    /** Hard ceiling for any code lifetime, whatever is configured: 7 days. */
+    private static final Duration ABSOLUTE_MAX_TTL = Duration.ofDays(7);
+
+    /** The longest lifetime a caller may ask for per request (authserver.handoff.max-code-ttl). */
+    @Value("${authserver.handoff.max-code-ttl:15m}")
+    private Duration maxCodeTtl = Duration.ofMinutes(15);
+
+    /** How many times a code works when the request does not say (authserver.handoff.code-max-uses). */
+    @Value("${authserver.handoff.code-max-uses:1}")
+    private int defaultMaxUses = 1;
+
+    /** The most uses a request may ask for (authserver.handoff.max-code-uses), never above 10. */
+    @Value("${authserver.handoff.max-code-uses:1}")
+    private int maxUsesCap = 1;
+
+    /** The default lifetime (authserver.handoff.code-ttl): kept between 5 seconds and 7 days. */
+    private static Duration clampTtl(Duration configured) {
+        if (configured == null) {
+            return Duration.ofSeconds(60);
+        }
+        if (configured.compareTo(MIN_TTL) < 0) {
+            return MIN_TTL;
+        }
+        return configured.compareTo(ABSOLUTE_MAX_TTL) > 0 ? ABSOLUTE_MAX_TTL : configured;
+    }
+
+    /**
+     * The lifetime for one code: the caller's request ("expiresInSeconds") if there is one, else the default. A request is
+     * limited to authserver.handoff.max-code-ttl (never above 7 days, never below 5 seconds).
+     */
+    Duration effectiveTtl(Long requestedSeconds) {
+        if (requestedSeconds == null) {
+            return this.codeTtl;
+        }
+        if (requestedSeconds < 1) {
+            throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request", "expiresInSeconds must be positive");
+        }
+        Duration ceiling = this.maxCodeTtl == null ? this.codeTtl : this.maxCodeTtl;
+        if (ceiling.compareTo(ABSOLUTE_MAX_TTL) > 0) {
+            ceiling = ABSOLUTE_MAX_TTL;
+        }
+        Duration wanted = Duration.ofSeconds(requestedSeconds);
+        if (wanted.compareTo(MIN_TTL) < 0) {
+            wanted = MIN_TTL;
+        }
+        return wanted.compareTo(ceiling) > 0 ? ceiling : wanted;
+    }
+
+    /**
+     * How many times one code may be redeemed: the request's "maxUses" if present, else the default, and never more than
+     * authserver.handoff.max-code-uses (itself at most 10). 1 = one-time code.
+     */
+    int effectiveMaxUses(Integer requested) {
+        if (requested != null && requested < 1) {
+            throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request", "maxUses must be at least 1");
+        }
+        int cap = Math.max(1, Math.min(this.maxUsesCap, 10));
+        int wanted = (requested != null) ? requested : this.defaultMaxUses;
+        return Math.max(1, Math.min(wanted, cap));
+    }
+
     public Issued issue(RegisteredClient source, String subjectToken, String targetClientId, String context, String ip) {
+        return issue(source, subjectToken, targetClientId, context, ip, null, null);
+    }
+
+    public Issued issue(RegisteredClient source, String subjectToken, String targetClientId, String context, String ip,
+            Long expiresInSeconds, Integer maxUses) {
+        Duration ttl = effectiveTtl(expiresInSeconds);
+        int uses = effectiveMaxUses(maxUses);
         if (!StringUtils.hasText(subjectToken)) {
             throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request", "subjectToken is required");
         }
@@ -157,9 +227,9 @@ public class HandoffService {
         String code = newCode();
         Instant now = Instant.now();
         this.handoffs.insertCode(code, source.getClientId(), targetClientId, subject, rolesOf(access), context, now,
-                now.plus(this.codeTtl));
+                now.plus(ttl), null, false, uses);
         this.audit.record("HANDOFF_ISSUED", source.getClientId(), subject, "SUCCESS", ip, "to " + targetClientId);
-        return new Issued(code, this.codeTtl.toSeconds());
+        return new Issued(code, ttl.toSeconds(), uses);
     }
 
     /** True when the client is registered to request hand-off codes on behalf of other clients. */
@@ -176,6 +246,13 @@ public class HandoffService {
      */
     public Issued issueOnBehalf(RegisteredClient issuer, String subjectToken, String targetClientId, String userRef,
             List<String> requestedRoles, String context, String ip) {
+        return issueOnBehalf(issuer, subjectToken, targetClientId, userRef, requestedRoles, context, ip, null, null);
+    }
+
+    public Issued issueOnBehalf(RegisteredClient issuer, String subjectToken, String targetClientId, String userRef,
+            List<String> requestedRoles, String context, String ip, Long expiresInSeconds, Integer maxUses) {
+        Duration ttl = effectiveTtl(expiresInSeconds);
+        int uses = effectiveMaxUses(maxUses);
         if (!StringUtils.hasText(subjectToken)) {
             throw new HandoffException(HttpStatus.BAD_REQUEST, "invalid_request", "subjectToken is required");
         }
@@ -252,10 +329,10 @@ public class HandoffService {
         String subject = source.getClientId() + ":" + reference;
         String code = newCode();
         this.handoffs.insertCode(code, source.getClientId(), targetClientId, subject, roles, context, now,
-                now.plus(this.codeTtl), issuer.getClientId(), true);
+                now.plus(ttl), issuer.getClientId(), true, uses);
         this.audit.record("HANDOFF_ISSUED_ON_BEHALF", issuer.getClientId(), subject, "SUCCESS", ip,
                 "to " + targetClientId + " for " + source.getClientId());
-        return new Issued(code, this.codeTtl.toSeconds());
+        return new Issued(code, ttl.toSeconds(), uses);
     }
 
     private Issued deny(RegisteredClient source, String subject, String target, HttpStatus status, String error,
