@@ -103,7 +103,7 @@ public class AuthorizationServerConfig {
             TokenErrorResponseHandler tokenErrorHandler, DirectoryProviderRegistry registry,
             SessionRepository sessions, SessionRevocationService revocation, AuditService audit,
             AuthServerProperties props, ResourceServerRepository resourceServers, MeterRegistry meters,
-            HandoffRepository handoffs)
+            HandoffRepository handoffs, @Value("${authserver.handoff.token-ttl:}") String handoffTokenTtl)
             throws Exception {
         http
             .cors(Customizer.withDefaults())
@@ -132,8 +132,13 @@ public class AuthorizationServerConfig {
                                     : provider);
                             providers.add(0, new AppLoginAuthenticationProvider(authorizationService, generator,
                                     loginService));
-                            providers.add(0, new HandoffAuthenticationProvider(authorizationService, generator, handoffs,
-                                    audit));
+                            HandoffAuthenticationProvider handoffProvider = new HandoffAuthenticationProvider(
+                                    authorizationService, generator, handoffs, audit);
+                            if (StringUtils.hasText(handoffTokenTtl)) {
+                                handoffProvider.setTokenTtl(
+                                        org.springframework.boot.convert.DurationStyle.detectAndParse(handoffTokenTtl.trim()));
+                            }
+                            providers.add(0, handoffProvider);
                         }))
                     .oidc((oidc) -> oidc
                         // /connect/logout also revokes the tokens of the session named by the id_token_hint
